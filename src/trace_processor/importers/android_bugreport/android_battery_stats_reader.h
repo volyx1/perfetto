@@ -46,8 +46,8 @@ class AndroidBatteryStatsReader : public ChunkedLineReader {
   // Called for each event parsed from the stream.
   // `event_ts` is the ts of the event as read from the log.
   // Default implementation just calls `SendToSorter`.
-  base::Status ProcessBatteryStatsHistoryEvent(
-      const base::StringView raw_event);
+  base::Status ProcessBatteryStatsHistoryEvent(base::StringView raw_event,
+                                               int64_t event_ts_ms);
 
   // Sends the given event to the sorting stage.
   // `event_ts` is the ts of the event as read from the log and will be
@@ -63,6 +63,13 @@ class AndroidBatteryStatsReader : public ChunkedLineReader {
   std::unique_ptr<TraceSorter::Stream<AndroidDumpstateEvent>> stream_;
 
   int64_t current_timestamp_ms_ = 0;
+
+  // Dpst / Dcpu CPU step events carry deltas accumulated since the previous
+  // step of the same kind. These track where the current step started so the
+  // events can be timestamped at the start of the interval they measured.
+  // Set at the start of the history (RESET, START, TIME or the first line).
+  std::optional<int64_t> dpst_step_start_ms_;
+  std::optional<int64_t> dcpu_step_start_ms_;
 };
 
 }  // namespace perfetto::trace_processor

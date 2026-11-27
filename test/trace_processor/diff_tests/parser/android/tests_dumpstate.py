@@ -66,6 +66,19 @@ EXAMPLE_CHECKIN_HISTORY_ITEMS = """9,0,i,vers,36,216,BP3A.250905.014,CP1A.260305
 9,h,10,-Eds=1
 """
 
+# Two CPU steps separated by a wall clock change. Each step's deltas are
+# timestamped at the start of the step: the first one at the RESET, the second
+# one at the end of the first step, shifted by the wall clock change.
+EXAMPLE_CHECKIN_CPU_STEPS = """9,0,i,vers,36,216,BP3A.250905.014,CP1A.260305.018
+9,h,0:RESET:TIME:1732816430344
+9,h,1000,Dcpu=100:200
+9,h,0,Dpst=1,2,3,4,5,6,SubsystemPowerState subsystem_0 name=AoC-A32
+9,h,500,+r
+9,h,0:TIME:1732816500000
+9,h,2000,Dcpu=300:400
+9,h,0,Dpst=10,20,30,40,50,60
+"""
+
 
 class AndroidDumpstate(TestSuite):
 
@@ -454,4 +467,103 @@ class AndroidDumpstate(TestSuite):
         out=Csv("""
         "ts","value"
         1732816431354000000,1.000000
+        """))
+
+  def test_standalone_battery_stats_cpu_steps(self):
+    return DiffTestBlueprint(
+        trace=RawText(EXAMPLE_CHECKIN_CPU_STEPS),
+        query="""
+        SELECT
+          name, ts, value
+        FROM counter
+        JOIN counter_track ON counter.track_id = counter_track.id
+        WHERE
+          name LIKE 'battery_stats.cpu_%'
+          OR name LIKE 'battery_stats.process_%'
+        ORDER BY
+          name, ts
+        """,
+        out=Csv("""
+        "name","ts","value"
+        "battery_stats.cpu_idle_ms",1732816430344000000,60.000000
+        "battery_stats.cpu_idle_ms",1732816499500000000,600.000000
+        "battery_stats.cpu_iowait_ms",1732816430344000000,30.000000
+        "battery_stats.cpu_iowait_ms",1732816499500000000,300.000000
+        "battery_stats.cpu_irq_ms",1732816430344000000,40.000000
+        "battery_stats.cpu_irq_ms",1732816499500000000,400.000000
+        "battery_stats.cpu_softirq_ms",1732816430344000000,50.000000
+        "battery_stats.cpu_softirq_ms",1732816499500000000,500.000000
+        "battery_stats.cpu_system_ms",1732816430344000000,20.000000
+        "battery_stats.cpu_system_ms",1732816499500000000,200.000000
+        "battery_stats.cpu_user_ms",1732816430344000000,10.000000
+        "battery_stats.cpu_user_ms",1732816499500000000,100.000000
+        "battery_stats.process_system_ms",1732816430344000000,2000.000000
+        "battery_stats.process_system_ms",1732816499500000000,4000.000000
+        "battery_stats.process_user_ms",1732816430344000000,1000.000000
+        "battery_stats.process_user_ms",1732816499500000000,3000.000000
+        """))
+
+  def test_standalone_battery_stats_cpu_step_start(self):
+    # A CPU step starts over at START.
+    return DiffTestBlueprint(
+        trace=RawText('''9,0,i,vers,36,216,BP3A.250905.014,CP1A.260305.018
+9,h,0:RESET:TIME:1732816430344
+9,h,1000:SHUTDOWN
+9,h,2000:START
+9,h,4000,Dcpu=1:2
+'''),
+        query="""
+        SELECT ts, value
+        FROM counter
+        JOIN counter_track ON counter.track_id = counter_track.id
+        WHERE name = 'battery_stats.process_user_ms'
+        """,
+        out=Csv("""
+        "ts","value"
+        1732816433344000000,10.000000
+        """))
+
+  def test_standalone_battery_stats_cpu_step_without_reset(self):
+    # Without RESET, START or TIME the first history line is where the first
+    # CPU step starts.
+    return DiffTestBlueprint(
+        trace=RawText('''9,0,i,vers,36,216,BP3A.250905.014,CP1A.260305.018
+9,h,1732816430344,+r
+9,h,1000,Dcpu=1:2
+9,h,2000,Dcpu=3:4
+'''),
+        query="""
+        SELECT ts, value
+        FROM counter
+        JOIN counter_track ON counter.track_id = counter_track.id
+        WHERE name = 'battery_stats.process_user_ms'
+        ORDER BY ts
+        """,
+        out=Csv("""
+        "ts","value"
+        1732816430344000000,10.000000
+        1732816431344000000,30.000000
+        """))
+
+  def test_standalone_battery_stats_cpu_step_time_delta(self):
+    # The delta of a wall clock TIME record counts towards the step in
+    # progress: the second step starts 5s before the new wall clock time.
+    return DiffTestBlueprint(
+        trace=RawText('''9,0,i,vers,36,216,BP3A.250905.014,CP1A.260305.018
+9,h,0:RESET:TIME:1732816430344
+9,h,1000,Dcpu=1:2
+9,h,5000:TIME:1732816500000
+9,h,0,Dcpu=3:4
+'''),
+        query="""
+        SELECT ts, value
+        FROM counter
+        JOIN counter_track ON counter.track_id = counter_track.id
+        WHERE name = 'battery_stats.process_user_ms'
+        ORDER BY ts
+        """,
+        out=Csv("""
+        "ts","value"
+        1732816430344000000,10.000000
+        1732816495000000000,30.000000
         """))

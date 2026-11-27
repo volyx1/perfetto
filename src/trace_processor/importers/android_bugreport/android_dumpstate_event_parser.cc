@@ -32,6 +32,7 @@
 #include "perfetto/ext/base/string_utils.h"
 #include "perfetto/ext/base/string_view.h"
 #include "perfetto/ext/base/string_view_splitter.h"
+#include "perfetto/ext/base/utils.h"
 #include "src/trace_processor/importers/android_bugreport/android_battery_stats_history_string_tracker.h"
 #include "src/trace_processor/importers/android_bugreport/android_dumpstate_event.h"
 #include "src/trace_processor/importers/common/event_tracker.h"
@@ -400,6 +401,12 @@ base::Status AndroidDumpstateEventParser::ProcessBatteryStatsHistoryItem(
     return base::OkStatus();
   }
 
+  // Attempt to parse any CPU step detail events (eg. Dpst=... or Dcpu=...)
+  ASSIGN_OR_RETURN(parsed, ProcessBatteryStatsHistoryCpuStep(item));
+  if (parsed) {
+    return base::OkStatus();
+  }
+
   return base::ErrStatus("Unhandled battery stats event");
 }
 
@@ -643,6 +650,67 @@ AndroidDumpstateEventParser::ProcessBatteryStatsHistoryWakeupReason(
       kBatteryStatsSliceBlueprint,
       tracks::Dimensions(base::StringView("wakeup")));
   context_->slice_tracker->Scoped(item.ts, track_id, kNullStringId, name_id, 0);
+  return true;
+}
+
+base::StatusOr<bool>
+AndroidDumpstateEventParser::ProcessBatteryStatsHistoryCpuStep(
+    const TokenizedBatteryStatsHistoryItem& item) {
+  // Dpst=user,system,iowait,irq,softirq,idle[,SubsystemPowerState ...].
+  // Only the first six /proc/stat fields are parsed; any trailing subsystem
+  // power state text is ignored.
+  static constexpr const char* kDpstCounterNames[] = {
+      "battery_stats.cpu_user_ms",    "battery_stats.cpu_system_ms",
+      "battery_stats.cpu_iowait_ms",  "battery_stats.cpu_irq_ms",
+      "battery_stats.cpu_softirq_ms", "battery_stats.cpu_idle_ms",
+  };
+  // Dcpu=user:system[/uid:utime:stime...]. Only the total user/system times
+  // are parsed; per-uid details are ignored.
+  static constexpr const char* kDcpuCounterNames[] = {
+      "battery_stats.process_user_ms",
+      "battery_stats.process_system_ms",
+  };
+
+  base::StringView fields = item.value;
+  char separator;
+  const char* const* counter_names;
+  size_t counter_count;
+  if (item.key == "Dpst") {
+    separator = ',';
+    counter_names = kDpstCounterNames;
+    counter_count = base::ArraySize(kDpstCounterNames);
+  } else if (item.key == "Dcpu") {
+    size_t uids_start = fields.find('/');
+    if (uids_start != base::StringView::npos) {
+      fields = fields.substr(0, uids_start);
+    }
+    separator = ':';
+    counter_names = kDcpuCounterNames;
+    counter_count = base::ArraySize(kDcpuCounterNames);
+  } else {
+    return false;
+  }
+
+  // The values are deltas accumulated over the step. The reader timestamps
+  // these events at the start of the step, so each counter sample covers the
+  // interval it was measured over.
+  // Values are in 1/100ths of a second; convert to milliseconds.
+  static constexpr int64_t kJiffiesToMs = 10;
+  base::StringViewSplitter splitter(fields, separator);
+  for (size_t i = 0; i < counter_count; ++i) {
+    base::StringView field = splitter.NextToken();
+    if (field.empty()) {
+      return base::ErrStatus("Malformed %.*s cpu step event",
+                             static_cast<int>(item.key.size()),
+                             item.key.data());
+    }
+    ASSIGN_OR_RETURN(int64_t jiffies, StringToStatusOrInt64(field));
+    TrackId counter_track = context_->track_tracker->InternTrack(
+        tracks::kAndroidBatteryStatsBlueprint,
+        tracks::Dimensions(base::StringView(counter_names[i])));
+    context_->event_tracker->PushCounter(
+        item.ts, static_cast<double>(jiffies * kJiffiesToMs), counter_track);
+  }
   return true;
 }
 

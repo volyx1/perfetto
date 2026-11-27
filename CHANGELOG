@@ -90,6 +90,8 @@ Unreleased:
    * Fixed Android battery stats history timestamps ignoring the time elapsed
      in START and SHUTDOWN records, and `*OVERFLOW*` records failing the whole
      import.
+   * Android battery stats per-step CPU times (`Dpst`, `Dcpu`) are now imported
+     as `battery_stats.cpu_*_ms` and `battery_stats.process_*_ms` counters.
   UI:
     * AndroidInputLifecycle arrows are now drawn as soon as an input slice is
       selected, with the latency grid in an "Input Lifecycle" details tab.

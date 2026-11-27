@@ -54,6 +54,11 @@ base::StatusOr<int64_t> StringToStatusOrInt64(base::StringView str) {
 // overflows, values are emitted inline as `uid:"string"` and the string itself
 // may contain commas (e.g. `+Etw=1000:"broadcast:1000:...,reason:..."`).
 //
+// A `Dpst=` item is special: the /proc/stat fields and the trailing free-text
+// subsystem power state are comma-separated on the same line
+// (`9,h,0,Dpst=u,s,io,irq,softirq,idle,SubsystemPowerState ...`), so the item
+// extends to the end of the line and consumes everything after it.
+//
 // An unbalanced quote (e.g. in a truncated or badly redacted value) must not
 // swallow the rest of the line: such an item ends at the next comma instead.
 class HistoryItemIterator {
@@ -64,6 +69,9 @@ class HistoryItemIterator {
   std::optional<base::StringView> Next() {
     if (done_) {
       return std::nullopt;
+    }
+    if (base::StartsWith(items_.substr(pos_), "Dpst=")) {
+      return Finish();
     }
     bool in_quotes = false;
     for (size_t i = pos_; i < items_.size(); ++i) {
@@ -150,9 +158,27 @@ base::Status AndroidBatteryStatsReader::ParseLine(base::StringView line) {
     size_t time_marker_index = possible_timestamp.find(time_adjustment_marker);
     if (time_marker_index != base::StringView::npos) {
       // Special case timestamp adjustment event.
-      ASSIGN_OR_RETURN(current_timestamp_ms_,
+      ASSIGN_OR_RETURN(int64_t new_timestamp_ms,
                        StringToStatusOrInt64(possible_timestamp.substr(
                            time_marker_index + time_adjustment_marker.size())));
+      if (possible_timestamp.find(":RESET") != base::StringView::npos) {
+        // Stats were reset: CPU steps start over from here.
+        dpst_step_start_ms_ = new_timestamp_ms;
+        dcpu_step_start_ms_ = new_timestamp_ms;
+      } else {
+        // Wall clock change (`<delta>:TIME:<wall>`): keep the elapsed time of
+        // the step in progress, including the delta of this record.
+        ASSIGN_OR_RETURN(int64_t delta,
+                         StringToStatusOrInt64(possible_timestamp.substr(
+                             0, possible_timestamp.find(':'))));
+        const int64_t shift_ms =
+            new_timestamp_ms - (current_timestamp_ms_ + delta);
+        for (auto* step_start : {&dpst_step_start_ms_, &dcpu_step_start_ms_}) {
+          *step_start = step_start->has_value() ? **step_start + shift_ms
+                                                : new_timestamp_ms;
+        }
+      }
+      current_timestamp_ms_ = new_timestamp_ms;
       return base::OkStatus();
     }
     size_t command_index = possible_timestamp.find(':');
@@ -163,18 +189,43 @@ base::Status AndroidBatteryStatsReader::ParseLine(base::StringView line) {
           int64_t delta,
           StringToStatusOrInt64(possible_timestamp.substr(0, command_index)));
       current_timestamp_ms_ += delta;
+      if (possible_timestamp.substr(command_index) == ":START") {
+        // Device boot: CPU steps start over from here.
+        dpst_step_start_ms_ = current_timestamp_ms_;
+        dcpu_step_start_ms_ = current_timestamp_ms_;
+      }
       return base::OkStatus();
     }
     ASSIGN_OR_RETURN(int64_t parsed_timestamp_delta,
                      StringToStatusOrInt64(possible_timestamp));
     current_timestamp_ms_ += parsed_timestamp_delta;
+    // If the history doesn't start with a RESET, START or TIME, its first
+    // line is the best approximation of where the first CPU step started.
+    for (auto* step_start : {&dpst_step_start_ms_, &dcpu_step_start_ms_}) {
+      if (!step_start->has_value()) {
+        *step_start = current_timestamp_ms_;
+      }
+    }
     HistoryItemIterator items(splitter.remainder());
     for (auto next = items.Next(); next.has_value(); next = items.Next()) {
       base::StringView item = *next;
       if (item.empty()) {
         continue;
       }
-      RETURN_IF_ERROR(ProcessBatteryStatsHistoryEvent(item));
+      std::optional<int64_t>* step_start = nullptr;
+      if (base::StartsWith(item, "Dpst=")) {
+        step_start = &dpst_step_start_ms_;
+      } else if (base::StartsWith(item, "Dcpu=")) {
+        step_start = &dcpu_step_start_ms_;
+      }
+      int64_t event_ts_ms = current_timestamp_ms_;
+      if (step_start) {
+        // Timestamp the step at its start so the deltas it carries cover the
+        // interval they were measured over, and start the next step here.
+        event_ts_ms = **step_start;
+        *step_start = current_timestamp_ms_;
+      }
+      RETURN_IF_ERROR(ProcessBatteryStatsHistoryEvent(item, event_ts_ms));
     }
 
   } else if (possible_event_type == "0") {
@@ -196,11 +247,12 @@ base::Status AndroidBatteryStatsReader::ParseLine(base::StringView line) {
 }
 
 base::Status AndroidBatteryStatsReader::ProcessBatteryStatsHistoryEvent(
-    base::StringView raw_event) {
+    base::StringView raw_event,
+    int64_t event_ts_ms) {
   AndroidDumpstateEvent event{
       AndroidDumpstateEvent::EventType::kBatteryStatsHistoryEvent,
       raw_event.ToStdString()};
-  return SendToSorter(std::chrono::milliseconds(current_timestamp_ms_), event);
+  return SendToSorter(std::chrono::milliseconds(event_ts_ms), event);
 }
 
 base::Status AndroidBatteryStatsReader::SendToSorter(
