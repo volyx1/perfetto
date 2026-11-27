@@ -24,6 +24,7 @@
 
 #include "perfetto/base/logging.h"
 #include "perfetto/base/status.h"
+#include "perfetto/ext/base/fnv_hash.h"
 #include "perfetto/ext/base/murmur_hash.h"
 #include "perfetto/ext/base/no_destructor.h"
 #include "perfetto/ext/base/status_macros.h"
@@ -212,6 +213,121 @@ base::StatusOr<int64_t> StringToStatusOrInt64(base::StringView str) {
   return possible_result.value();
 }
 
+// Parses a uid as printed by Android's UserHandle.formatUid() back into the
+// raw integer uid: `1000` stays as is, `u<user>a<n>` is an app uid,
+// `u<user>i<n>` an isolated uid, `u<user>ai<n>` an app zygote isolated uid and
+// `u<user>s<n>` a system uid of a secondary user.
+base::StatusOr<int64_t> ParseFormattedUid(base::StringView uid) {
+  if (!base::StartsWith(uid, "u")) {
+    return StringToStatusOrInt64(uid);
+  }
+  // Constants from frameworks/base/core/java/android/os/{UserHandle,Process}.
+  static constexpr int64_t kPerUserRange = 100000;
+  static constexpr int64_t kFirstApplicationUid = 10000;
+  static constexpr int64_t kFirstAppZygoteIsolatedUid = 90000;
+  static constexpr int64_t kFirstIsolatedUid = 99000;
+
+  size_t type_start = 1;
+  while (type_start < uid.size() && uid.at(type_start) >= '0' &&
+         uid.at(type_start) <= '9') {
+    ++type_start;
+  }
+  ASSIGN_OR_RETURN(int64_t user_id,
+                   StringToStatusOrInt64(uid.substr(1, type_start - 1)));
+  base::StringView rest = uid.substr(type_start);
+  int64_t app_id_base;
+  size_t type_len;
+  if (base::StartsWith(rest, "ai")) {
+    app_id_base = kFirstAppZygoteIsolatedUid;
+    type_len = 2;
+  } else if (base::StartsWith(rest, "a")) {
+    app_id_base = kFirstApplicationUid;
+    type_len = 1;
+  } else if (base::StartsWith(rest, "i")) {
+    app_id_base = kFirstIsolatedUid;
+    type_len = 1;
+  } else if (base::StartsWith(rest, "s")) {
+    app_id_base = 0;
+    type_len = 1;
+  } else {
+    return base::ErrStatus("Unknown formatted uid type");
+  }
+  ASSIGN_OR_RETURN(int64_t app_id_offset,
+                   StringToStatusOrInt64(rest.substr(type_len)));
+  return user_id * kPerUserRange + app_id_base + app_id_offset;
+}
+
+// A history string value resolved to a (uid, string) pair.
+//
+// Values referencing the history string pool are plain pool indices (e.g.
+// `Etp=12`). When the pool overflows, BatteryStats emits the value inline as
+// `uid:"string"` instead (e.g. `+Esc=10324:"sensor:0x101001e"` or
+// `+Ejb=u0a135:".../SystemJobService"`). Formatted uids (e.g. `u0a135`) are
+// converted back to raw uids (e.g. `10135`) so that inline and pool values
+// for the same app produce the same names.
+struct ResolvedHistoryString {
+  // The uid, either from the string pool or from the inline value.
+  int64_t uid;
+  // The string, either from the string pool or decoded from the inline value.
+  // Points into the pool, the value or the caller provided storage, so it is
+  // only valid while those are.
+  base::StringView str;
+};
+
+// Resolves `value` to a (uid, string) pair. `unescaped` provides storage for
+// inline strings which need unescaping; other strings are not copied.
+base::StatusOr<ResolvedHistoryString> ResolveHistoryString(
+    AndroidBatteryStatsHistoryStringTracker* tracker,
+    base::StringView value,
+    std::string* unescaped) {
+  size_t sep = value.find(':');
+  if (sep != base::StringView::npos) {
+    // Inline pool-overflow value of the form `uid:"string"`.
+    ASSIGN_OR_RETURN(int64_t uid, ParseFormattedUid(value.substr(0, sep)));
+    base::StringView str = value.substr(sep + 1);
+    if (str.size() >= 2 && str.at(0) == '"' && str.at(str.size() - 1) == '"') {
+      str = str.substr(1, str.size() - 2);
+      // Android's checkin writer escapes embedded quotes by doubling them.
+      if (str.find("\"\"") != base::StringView::npos) {
+        *unescaped = base::ReplaceAll(str.ToStdString(), "\"\"", "\"");
+        str = base::StringView(*unescaped);
+      }
+    }
+    return ResolvedHistoryString{uid, str};
+  }
+  ASSIGN_OR_RETURN(int64_t hsp_index, StringToStatusOrInt64(value));
+  if (!tracker->HasIndex(hsp_index)) {
+    return base::ErrStatus("History string pool index out of range");
+  }
+  return ResolvedHistoryString{tracker->GetUid(hsp_index),
+                               base::StringView(tracker->GetString(hsp_index))};
+}
+
+// Builds the name of a slice for a history string value, e.g.
+// `+job=10135:"com.foo/.BarService"`. Not using a StackString as inline
+// values can be arbitrarily long.
+std::string HistoryStringSliceName(base::StringView prefix,
+                                   base::StringView name,
+                                   const ResolvedHistoryString& resolved) {
+  std::string slice_name = prefix.ToStdString();
+  slice_name.append(name.data(), name.size());
+  slice_name += '=';
+  slice_name += std::to_string(resolved.uid);
+  slice_name += ":\"";
+  slice_name.append(resolved.str.data(), resolved.str.size());
+  slice_name += '"';
+  return slice_name;
+}
+
+// Slice tracks for battery stats history events, one per event name.
+constexpr auto kBatteryStatsSliceBlueprint = tracks::SliceBlueprint(
+    "battery_stats",
+    tracks::Dimensions(tracks::StringDimensionBlueprint("bstats_item_name")),
+    tracks::FnNameBlueprint([](base::StringView item) {
+      return base::StackString<1024>("battery_stats.%.*s", int(item.size()),
+                                     item.data());
+    }));
+
 }  // namespace
 
 AndroidDumpstateEventParser::~AndroidDumpstateEventParser() = default;
@@ -230,11 +346,19 @@ void AndroidDumpstateEventParser::Parse(int64_t ts,
 base::Status AndroidDumpstateEventParser::ProcessBatteryStatsHistoryItem(
     int64_t ts,
     const std::string& raw_event) {
-  base::StringViewSplitter splitter(base::StringView(raw_event), '=');
+  // Split the key and value on the first '=' only: inline pool-overflow
+  // strings may themselves contain '=' (e.g. `+Etw=1000:"a=b"`).
+  base::StringView raw_view(raw_event);
+  size_t eq = raw_view.find('=');
   TokenizedBatteryStatsHistoryItem item;
   item.ts = ts;
-  item.key = splitter.NextToken();
-  item.value = splitter.NextToken();
+  if (eq == base::StringView::npos) {
+    item.key = raw_view;
+    item.value = "";
+  } else {
+    item.key = raw_view.substr(0, eq);
+    item.value = raw_view.substr(eq + 1);
+  }
   item.prefix = "";
   if (item.key.size() > 0 && (item.key.at(0) == '+' || item.key.at(0) == '-')) {
     item.prefix = item.key.substr(0, 1);
@@ -280,24 +404,16 @@ AndroidDumpstateEventParser::ProcessBatteryStatsHistoryEvent(
   }
   // Process a history event
   ASSIGN_OR_RETURN(std::string item_name, GetEventFromShortName(item.key));
-  ASSIGN_OR_RETURN(int64_t hsp_index, StringToStatusOrInt64(item.value));
-  const int32_t uid = history_string_tracker_->GetUid(hsp_index);
-  const std::string& event_str = history_string_tracker_->GetString(hsp_index);
+  std::string unescaped;
+  ASSIGN_OR_RETURN(
+      ResolvedHistoryString resolved,
+      ResolveHistoryString(history_string_tracker_, item.value, &unescaped));
 
-  static constexpr auto kBlueprint = tracks::SliceBlueprint(
-      "battery_stats",
-      tracks::Dimensions(tracks::StringDimensionBlueprint("bstats_item_name")),
-      tracks::FnNameBlueprint([](base::StringView item) {
-        return base::StackString<1024>("battery_stats.%.*s", int(item.size()),
-                                       item.data());
-      }));
-
-  base::StackString<255> slice_name("%s%s=%d:\"%s\"",
-                                    item.prefix.ToStdString().c_str(),
-                                    item_name.c_str(), uid, event_str.c_str());
-  StringId name_id = context_->storage->InternString(slice_name.c_str());
+  StringId name_id = context_->storage->InternString(HistoryStringSliceName(
+      item.prefix, base::StringView(item_name), resolved));
   TrackId track_id = context_->track_tracker->InternTrack(
-      kBlueprint, tracks::Dimensions(base::StringView(item_name)));
+      kBatteryStatsSliceBlueprint,
+      tracks::Dimensions(base::StringView(item_name)));
   context_->slice_tracker->Scoped(item.ts, track_id, kNullStringId, name_id, 0);
   return true;
 }
@@ -459,8 +575,8 @@ AndroidDumpstateEventParser::ProcessBatteryStatsHistoryWakeLocks(
   }
   // We can only support wakeup parsing on battery stats ver 36+ since on
   // older versions the "-w" event does not have a history string
-  // associated with it. This history sting is needed, since we use the
-  // HSP index as the "cookie" to disambiguate overlapping wakelocks.
+  // associated with it. This history string is needed to pair the "-w" with
+  // its "+w".
   if (history_string_tracker_->battery_stats_version() < 36) {
     return base::ErrStatus("Wakelocks unsupported on batterystats ver < 36");
   }
@@ -469,16 +585,24 @@ AndroidDumpstateEventParser::ProcessBatteryStatsHistoryWakeLocks(
       "dumpstate_wakelocks", tracks::DimensionBlueprints(),
       tracks::StaticNameBlueprint("WakeLocks"));
 
-  ASSIGN_OR_RETURN(int64_t hsp_index, StringToStatusOrInt64(item.value));
+  std::string unescaped;
+  ASSIGN_OR_RETURN(
+      ResolvedHistoryString resolved,
+      ResolveHistoryString(history_string_tracker_, item.value, &unescaped));
+  // The (uid, string) pair disambiguates overlapping wakelocks. It is used
+  // rather than the pool index so that a begin and an end match even when one
+  // is a pool value and the other an inline value (e.g. across a pool
+  // overflow).
+  const auto cookie = static_cast<int64_t>(
+      base::FnvHasher::Combine(resolved.uid, resolved.str));
   if (item.prefix == "+") {
-    StringId name_id = context_->storage->InternString(
-        history_string_tracker_->GetString(hsp_index));
+    StringId name_id = context_->storage->InternString(resolved.str);
     TrackId id = context_->track_compressor->InternBegin(
-        kBlueprint, tracks::Dimensions(), static_cast<int64_t>(hsp_index));
+        kBlueprint, tracks::Dimensions(), cookie);
     context_->slice_tracker->Begin(item.ts, id, kNullStringId, name_id);
   } else {
     TrackId id = context_->track_compressor->InternEnd(
-        kBlueprint, tracks::Dimensions(), static_cast<int64_t>(hsp_index));
+        kBlueprint, tracks::Dimensions(), cookie);
     context_->slice_tracker->End(item.ts, id);
   }
   return true;

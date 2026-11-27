@@ -81,6 +81,9 @@ Unreleased:
    * Fixed importing Android bugreports and dumpstate files with CRLF line
      endings: battery stats lines failed to parse and dumpstate section
      markers were not recognized.
+   * Android battery stats history values emitted inline when the history
+     string pool overflows (`uid:"string"`) are now imported instead of being
+     dropped.
   UI:
     * AndroidInputLifecycle arrows are now drawn as soon as an input slice is
       selected, with the latency grid in an "Input Lifecycle" details tab.
