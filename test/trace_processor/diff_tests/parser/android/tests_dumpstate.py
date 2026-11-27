@@ -415,3 +415,43 @@ class AndroidDumpstate(TestSuite):
         "track_name","name","dur"
         "battery_stats.wakeup","wakeup=0:""reason""",0
         '''))
+
+  def test_standalone_battery_stats_start_shutdown_delta(self):
+    # The time delta of START and SHUTDOWN records is accounted for.
+    return DiffTestBlueprint(
+        trace=RawText('''9,0,i,vers,36,216,BP3A.250905.014,CP1A.260305.018
+9,h,0:RESET:TIME:1732816430344
+9,h,1000:SHUTDOWN
+9,h,2000:START
+9,h,4000,+r
+'''),
+        query="""
+        SELECT ts, value
+        FROM counter
+        JOIN counter_track ON counter.track_id = counter_track.id
+        WHERE name = 'battery_stats.running'
+        """,
+        out=Csv("""
+        "ts","value"
+        1732816437344000000,1.000000
+        """))
+
+  def test_standalone_battery_stats_overflow_command(self):
+    # Unknown `<delta>:<COMMAND>` records such as *OVERFLOW* don't abort the
+    # import and their delta is accounted for.
+    return DiffTestBlueprint(
+        trace=RawText('''9,0,i,vers,36,216,BP3A.250905.014,CP1A.260305.018
+9,h,0:RESET:TIME:1732816430344
+9,h,1000:*OVERFLOW*
+9,h,10,+r
+'''),
+        query="""
+        SELECT ts, value
+        FROM counter
+        JOIN counter_track ON counter.track_id = counter_track.id
+        WHERE name = 'battery_stats.running'
+        """,
+        out=Csv("""
+        "ts","value"
+        1732816431354000000,1.000000
+        """))

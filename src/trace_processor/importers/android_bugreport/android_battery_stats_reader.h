@@ -62,7 +62,7 @@ class AndroidBatteryStatsReader : public ChunkedLineReader {
       history_string_tracker_;
   std::unique_ptr<TraceSorter::Stream<AndroidDumpstateEvent>> stream_;
 
-  int64_t current_timestamp_ms_;
+  int64_t current_timestamp_ms_ = 0;
 };
 
 }  // namespace perfetto::trace_processor

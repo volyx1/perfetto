@@ -87,6 +87,9 @@ Unreleased:
    * Android battery stats now import wakeup reasons (`battery_stats.wakeup`),
      the battery temperature (`batt.temperature_c`) and the `state` and
      `display_state_changed` history events.
+   * Fixed Android battery stats history timestamps ignoring the time elapsed
+     in START and SHUTDOWN records, and `*OVERFLOW*` records failing the whole
+     import.
   UI:
     * AndroidInputLifecycle arrows are now drawn as soon as an input slice is
       selected, with the latency grid in an "Input Lifecycle" details tab.
