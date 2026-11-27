@@ -78,7 +78,7 @@ class AndroidBugreport(TestSuite):
         out=Csv("""
         "type","count"
         "battery_stats_history_events",10185
-        "battery_stats_history_states",12245
+        "battery_stats_history_states",12949
         """))
 
   def test_android_bugreport_logs(self):

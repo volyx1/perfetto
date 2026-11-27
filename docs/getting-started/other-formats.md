@@ -1134,7 +1134,12 @@ board-level information and specific service dumps like `batterystats`.
       persistent logcat files (`FS/data/misc/logd/logcat*`) into the
       `android_logs` SQL table.
     - Extracts **battery statistics** from the `CHECKIN BATTERYSTATS` section
-      of the dumpstate into `battery_stats.*` counter and event tracks.
+      of the dumpstate into `battery_stats.*` counter and event tracks. This
+      covers state changes (screen, radios, sensors, ...), event timelines
+      (jobs, syncs, top/foreground apps, alarms, ...), wakeup reasons
+      (`battery_stats.wakeup`), wakelocks (`WakeLocks`), battery level, charge,
+      voltage and temperature (`batt.*`), and per-step CPU times
+      (`battery_stats.cpu_*_ms`, `battery_stats.process_*_ms`).
   - This integrated approach allows users to analyze key system state (from
     `dumpstate`), logs and battery information from the bugreport within a
     unified Perfetto environment, without needing to manually extract these
