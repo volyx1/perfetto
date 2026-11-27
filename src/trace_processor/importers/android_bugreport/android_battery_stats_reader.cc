@@ -155,12 +155,14 @@ base::Status AndroidBatteryStatsReader::ParseLine(base::StringView line) {
                            time_marker_index + time_adjustment_marker.size())));
       return base::OkStatus();
     }
-    if (possible_timestamp.find(":START") != base::StringView::npos) {
-      // Ignore line
-      return base::OkStatus();
-    }
-    if (possible_timestamp.find(":SHUTDOWN") != base::StringView::npos) {
-      // Ignore line
+    size_t command_index = possible_timestamp.find(':');
+    if (command_index != base::StringView::npos) {
+      // Other `<delta>:<COMMAND>` records (e.g. START, SHUTDOWN, *OVERFLOW*)
+      // have no items, but the time delta still has to be accounted for.
+      ASSIGN_OR_RETURN(
+          int64_t delta,
+          StringToStatusOrInt64(possible_timestamp.substr(0, command_index)));
+      current_timestamp_ms_ += delta;
       return base::OkStatus();
     }
     ASSIGN_OR_RETURN(int64_t parsed_timestamp_delta,
