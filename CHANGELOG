@@ -78,6 +78,9 @@ Unreleased:
      `execute_and_flatten_polars()` crashing when a query failed with
      `execute_failure_handling=FailureHandling.INCREMENT_STAT`. Failed traces
      are now skipped.
+   * Fixed importing Android bugreports and dumpstate files with CRLF line
+     endings: battery stats lines failed to parse and dumpstate section
+     markers were not recognized.
   UI:
     * AndroidInputLifecycle arrows are now drawn as soon as an input slice is
       selected, with the latency grid in an "Input Lifecycle" details tab.
