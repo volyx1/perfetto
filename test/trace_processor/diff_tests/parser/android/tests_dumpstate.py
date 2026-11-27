@@ -53,6 +53,19 @@ EXAMPLE_CHECKIN_INLINE = """9,0,i,vers,36,216,BP3A.250905.014,CP1A.260305.018
 9,h,10,+Etw=1000:"broadcast:1000:action.COMPLETED,reason:foo"
 """
 
+EXAMPLE_CHECKIN_HISTORY_ITEMS = """9,0,i,vers,36,216,BP3A.250905.014,CP1A.260305.018
+9,hsp,0,0,"474 btpower_hostwake_isr"
+9,hsp,1,1000,"*alarm*"
+9,h,0:RESET:TIME:1732816430344
+9,h,0,Bl=61,Bs=d,Bp=n,Bt=325,Bv=3950,Bcc=2688,+r,+S
+9,h,10,wr=0
+9,h,10,wr=0:"custom reason"
+9,h,10,+Esc=10324:"sensor:0x101001e"
+9,h,10,-Esc=10324:"sensor:0x101001e"
+9,h,10,+Eds=1
+9,h,10,-Eds=1
+"""
+
 
 class AndroidDumpstate(TestSuite):
 
@@ -320,3 +333,85 @@ class AndroidDumpstate(TestSuite):
         "len","suffix"
         2021,"xx""
         """))
+
+  def test_standalone_battery_stats_wakeup_reasons(self):
+    return DiffTestBlueprint(
+        trace=RawText(EXAMPLE_CHECKIN_HISTORY_ITEMS),
+        query="""
+        SELECT
+          ts, slice.name, dur
+        FROM slice
+        JOIN track ON slice.track_id = track.id
+        WHERE
+          track.name = 'battery_stats.wakeup'
+        ORDER BY
+          ts
+        """,
+        out=Csv("""
+        "ts","name","dur"
+        1732816430354000000,"wakeup=0:"474 btpower_hostwake_isr"",0
+        1732816430364000000,"wakeup=0:"custom reason"",0
+        """))
+
+  def test_standalone_battery_stats_temperature(self):
+    return DiffTestBlueprint(
+        trace=RawText(EXAMPLE_CHECKIN_HISTORY_ITEMS),
+        query="""
+        SELECT
+          name, ts, value
+        FROM counter
+        JOIN counter_track ON counter.track_id = counter_track.id
+        WHERE
+          name LIKE 'batt.%'
+        ORDER BY
+          name
+        """,
+        out=Csv("""
+        "name","ts","value"
+        "batt.capacity_pct",1732816430344000000,61.000000
+        "batt.charge_uah",1732816430344000000,2688000.000000
+        "batt.temperature_c",1732816430344000000,32.500000
+        "batt.voltage_uv",1732816430344000000,3950000.000000
+        """))
+
+  def test_standalone_battery_stats_state_events(self):
+    return DiffTestBlueprint(
+        trace=RawText(EXAMPLE_CHECKIN_HISTORY_ITEMS),
+        query="""
+        SELECT
+          track.name AS track_name, ts, slice.name, dur
+        FROM slice
+        JOIN track ON slice.track_id = track.id
+        WHERE
+          track.name IN (
+            'battery_stats.state',
+            'battery_stats.display_state_changed'
+          )
+        ORDER BY
+          ts
+        """,
+        out=Csv("""
+        "track_name","ts","name","dur"
+        "battery_stats.state",1732816430374000000,"+state=10324:"sensor:0x101001e"",0
+        "battery_stats.state",1732816430384000000,"-state=10324:"sensor:0x101001e"",0
+        "battery_stats.display_state_changed",1732816430394000000,"+display_state_changed=1000:"*alarm*"",0
+        "battery_stats.display_state_changed",1732816430404000000,"-display_state_changed=1000:"*alarm*"",0
+        """))
+
+  def test_standalone_battery_stats_wakeup_reason_escaped_quotes(self):
+    return DiffTestBlueprint(
+        trace=RawText('''9,0,i,vers,36,216,BP3A.250905.014,CP1A.260305.018
+9,h,0:RESET:TIME:1732816430344
+9,h,10,wr=0:"""reason"""
+'''),
+        query="""
+        SELECT
+          track.name AS track_name, slice.name, dur
+        FROM slice
+        JOIN track ON slice.track_id = track.id
+        ORDER BY ts
+        """,
+        out=Csv('''
+        "track_name","name","dur"
+        "battery_stats.wakeup","wakeup=0:""reason""",0
+        '''))

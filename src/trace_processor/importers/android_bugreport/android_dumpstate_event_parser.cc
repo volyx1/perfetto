@@ -64,6 +64,7 @@ base::StatusOr<std::string> GetEventFromShortName(base::StringView short_name) {
               {"Eaa", "pkgactive"},  {"Etw", "tmpwhitelist"},
               {"Esw", "screenwake"}, {"Ewa", "wakeupap"},
               {"Elw", "longwake"},   {"Eec", "est_capacity"},
+              {"Esc", "state"},      {"Eds", "display_state_changed"},
           }));
   auto result = checkin_event_name_to_enum.ref().find(short_name);
   if (result == checkin_event_name_to_enum.ref().end()) {
@@ -393,6 +394,12 @@ base::Status AndroidDumpstateEventParser::ProcessBatteryStatsHistoryItem(
     return base::OkStatus();
   }
 
+  // Attempt to parse any wakeup reason events (eg. wr=123)
+  ASSIGN_OR_RETURN(parsed, ProcessBatteryStatsHistoryWakeupReason(item));
+  if (parsed) {
+    return base::OkStatus();
+  }
+
   return base::ErrStatus("Unhandled battery stats event");
 }
 
@@ -488,6 +495,8 @@ AndroidDumpstateEventParser::ProcessBatteryStatsHistoryBatteryCounter(
   // process history state of form "state=12345" or "state=abcde"
   TrackId counter_track;
   int64_t counter_value;
+  // Divides `counter_value` to convert it into the unit of the track.
+  double counter_divisor = 1.0;
   if (item.key == "Bl") {
     counter_track = context_->track_tracker->InternTrack(
         tracks::kBatteryCounterBlueprint,
@@ -509,6 +518,14 @@ AndroidDumpstateEventParser::ProcessBatteryStatsHistoryBatteryCounter(
     // battery stats gives us charge in milli-volts, but the track
     // expects the value to be in micro-volts
     counter_value *= 1000;
+  } else if (item.key == "Bt") {
+    counter_track = context_->track_tracker->InternTrack(
+        tracks::kBatteryCounterBlueprint,
+        tracks::Dimensions(kUnknownBatteryName, "temperature_c"));
+    ASSIGN_OR_RETURN(counter_value, StringToStatusOrInt64(item.value));
+    // battery stats gives us the temperature in tenths of a degree Celsius,
+    // but the track expects the value to be in degrees Celsius.
+    counter_divisor = 10.0;
   } else if (item.key == "Bs") {
     static constexpr auto kBatteryStatusBlueprint = tracks::CounterBlueprint(
         "battery_status", tracks::UnknownUnitBlueprint(),
@@ -563,7 +580,8 @@ AndroidDumpstateEventParser::ProcessBatteryStatsHistoryBatteryCounter(
   }
 
   context_->event_tracker->PushCounter(
-      item.ts, static_cast<double>(counter_value), counter_track);
+      item.ts, static_cast<double>(counter_value) / counter_divisor,
+      counter_track);
   return true;
 }
 
@@ -605,6 +623,26 @@ AndroidDumpstateEventParser::ProcessBatteryStatsHistoryWakeLocks(
         kBlueprint, tracks::Dimensions(), cookie);
     context_->slice_tracker->End(item.ts, id);
   }
+  return true;
+}
+
+base::StatusOr<bool>
+AndroidDumpstateEventParser::ProcessBatteryStatsHistoryWakeupReason(
+    const TokenizedBatteryStatsHistoryItem& item) {
+  if (item.key != "wr" || item.value.empty()) {
+    return false;
+  }
+  std::string unescaped;
+  ASSIGN_OR_RETURN(
+      ResolvedHistoryString resolved,
+      ResolveHistoryString(history_string_tracker_, item.value, &unescaped));
+
+  StringId name_id = context_->storage->InternString(
+      HistoryStringSliceName("", "wakeup", resolved));
+  TrackId track_id = context_->track_tracker->InternTrack(
+      kBatteryStatsSliceBlueprint,
+      tracks::Dimensions(base::StringView("wakeup")));
+  context_->slice_tracker->Scoped(item.ts, track_id, kNullStringId, name_id, 0);
   return true;
 }
 
