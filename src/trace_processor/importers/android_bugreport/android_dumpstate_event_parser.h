@@ -66,6 +66,8 @@ class AndroidDumpstateEventParser
       const TokenizedBatteryStatsHistoryItem& item);
   base::StatusOr<bool> ProcessBatteryStatsHistoryWakeLocks(
       const TokenizedBatteryStatsHistoryItem& item);
+  base::StatusOr<bool> ProcessBatteryStatsHistoryWakeupReason(
+      const TokenizedBatteryStatsHistoryItem& item);
 };
 
 }  // namespace perfetto::trace_processor
