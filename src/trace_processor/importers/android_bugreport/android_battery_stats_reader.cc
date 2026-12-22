@@ -48,6 +48,54 @@ base::StatusOr<int64_t> StringToStatusOrInt64(base::StringView str) {
   }
   return possible_result.value();
 }
+
+// Iterates over the items of a `9,h,...` history line, splitting on commas
+// while honouring double-quoted regions: when the history string pool
+// overflows, values are emitted inline as `uid:"string"` and the string itself
+// may contain commas (e.g. `+Etw=1000:"broadcast:1000:...,reason:..."`).
+//
+// An unbalanced quote (e.g. in a truncated or badly redacted value) must not
+// swallow the rest of the line: such an item ends at the next comma instead.
+class HistoryItemIterator {
+ public:
+  explicit HistoryItemIterator(base::StringView items) : items_(items) {}
+
+  // Returns the next item, or std::nullopt once all items have been returned.
+  std::optional<base::StringView> Next() {
+    if (done_) {
+      return std::nullopt;
+    }
+    bool in_quotes = false;
+    for (size_t i = pos_; i < items_.size(); ++i) {
+      char c = items_.at(i);
+      if (c == '"') {
+        in_quotes = !in_quotes;
+      } else if (c == ',' && !in_quotes) {
+        return Advance(i);
+      }
+    }
+    size_t comma = in_quotes ? items_.find(',', pos_) : base::StringView::npos;
+    return comma == base::StringView::npos ? Finish() : Advance(comma);
+  }
+
+ private:
+  // Returns the item ending at the comma at `end` and moves past the comma.
+  base::StringView Advance(size_t end) {
+    base::StringView item = items_.substr(pos_, end - pos_);
+    pos_ = end + 1;
+    return item;
+  }
+
+  // Returns the item extending to the end of the line.
+  base::StringView Finish() {
+    done_ = true;
+    return items_.substr(pos_);
+  }
+
+  const base::StringView items_;
+  size_t pos_ = 0;
+  bool done_ = false;
+};
 }  // namespace
 
 AndroidBatteryStatsReader::AndroidBatteryStatsReader(
@@ -118,8 +166,12 @@ base::Status AndroidBatteryStatsReader::ParseLine(base::StringView line) {
     ASSIGN_OR_RETURN(int64_t parsed_timestamp_delta,
                      StringToStatusOrInt64(possible_timestamp));
     current_timestamp_ms_ += parsed_timestamp_delta;
-    for (base::StringView item = splitter.NextToken(); !item.empty();
-         item = splitter.NextToken()) {
+    HistoryItemIterator items(splitter.remainder());
+    for (auto next = items.Next(); next.has_value(); next = items.Next()) {
+      base::StringView item = *next;
+      if (item.empty()) {
+        continue;
+      }
       RETURN_IF_ERROR(ProcessBatteryStatsHistoryEvent(item));
     }
 
